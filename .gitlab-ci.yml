@@ -33,7 +33,7 @@ cache:
 lint:
   stage: lint
   script:
-    - pip install "ruff>=0.6"
+    - pip install "$(grep '^ruff==' requirements-dev.txt)"   # the version uv.lock holds
     - ruff check .
   rules:
     - if: $CI_PIPELINE_SOURCE == "push"
@@ -44,7 +44,9 @@ test:
   # Nothing here needs lint's output: run beside it instead of after it.
   needs: []
   script:
-    - pip install -e ".[test]"
+    # uv.lock's versions with the test extra (requirements-dev.txt is uv's export), then the project itself.
+    - pip install -r requirements-dev.txt
+    - pip install --no-deps -e .
     - pytest -q --junitxml=test-results/junit.xml
   artifacts:
     when: always
