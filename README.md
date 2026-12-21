@@ -133,8 +133,8 @@ flowchart LR
 ## Development
 
 ```bash
-python -m venv .venv && .venv/bin/pip install -e ".[test]"
-.venv/bin/ruff check . && .venv/bin/pytest
+uv sync --locked --extra test    # .venv from uv.lock, with the test extra (plain `uv sync` leaves it out)
+uv run ruff check . && uv run pytest
 python scripts/dev.py 3004          # the demo on http://localhost:3004
 python scripts/screenshots.py       # retake the README screenshots (needs Playwright)
 ```
