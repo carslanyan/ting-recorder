@@ -5,9 +5,11 @@ FROM public.ecr.aws/docker/library/python:3.13-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 
 WORKDIR /app
-COPY pyproject.toml README.md LICENSE ./
+# requirements.txt is uv's export of uv.lock (the weekly lock refresh exports it again): every dependency at its locked
+# version, then the app itself with nothing more.
+COPY requirements.txt pyproject.toml README.md LICENSE ./
 COPY ting_recorder ./ting_recorder
-RUN pip install . && useradd --system --uid 10001 --home-dir /data --no-create-home ting && mkdir -p /data \
+RUN pip install -r requirements.txt && pip install --no-deps . && useradd --system --uid 10001 --home-dir /data --no-create-home ting && mkdir -p /data \
     && chown ting /data
 
 USER 10001
