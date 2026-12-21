@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
 import json
 import secrets
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -115,33 +117,42 @@ class FakeHub:
         self.connections = 0
         self.headers: list[dict[str, str]] = []
         self.close_after_frames = False
+        # Called with the socket once ComboBinaryData is subscribed, to keep sending frames as a task.
+        self.stream: Callable[[web.WebSocketResponse], Awaitable[None]] | None = None
 
     async def handle(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         self.connections += 1
         self.headers.append(dict(request.headers))
-        async for msg in ws:
-            if msg.type == WSMsgType.BINARY and msg.data.startswith(b"{"):
-                await ws.send_bytes(b"{}" + signalr.RS)
-                continue
-            if msg.type != WSMsgType.BINARY:
-                continue
-            for body in signalr.split(msg.data):
-                m = msgpack.unpackb(body, raw=False, timestamp=3)
-                if m[0] == 1 and m[3] == "InitializeStreaming":
-                    self.subscriptions.append(m[4][0])
-                    if self.refuse:
-                        await ws.send_bytes(signalr.frame([3, {}, m[2], 1, "Unauthorized"]))
-                        continue
-                    await ws.send_bytes(signalr.frame([3, {}, m[2], 2]))
-                    if m[4][0]["DataElement"] == "ComboBinaryData":
-                        for f in self.frames:
-                            await ws.send_bytes(f)
-                        if self.close_after_frames:
-                            await ws.send_bytes(signalr.frame([7, "bye", False]))
-                elif m[0] == 1 and m[3] == "UnInitializeStreaming":
-                    self.released.append(m[4][0]["DataElement"])
+        streamer: asyncio.Task[None] | None = None
+        try:
+            async for msg in ws:
+                if msg.type == WSMsgType.BINARY and msg.data.startswith(b"{"):
+                    await ws.send_bytes(b"{}" + signalr.RS)
+                    continue
+                if msg.type != WSMsgType.BINARY:
+                    continue
+                for body in signalr.split(msg.data):
+                    m = msgpack.unpackb(body, raw=False, timestamp=3)
+                    if m[0] == 1 and m[3] == "InitializeStreaming":
+                        self.subscriptions.append(m[4][0])
+                        if self.refuse:
+                            await ws.send_bytes(signalr.frame([3, {}, m[2], 1, "Unauthorized"]))
+                            continue
+                        await ws.send_bytes(signalr.frame([3, {}, m[2], 2]))
+                        if m[4][0]["DataElement"] == "ComboBinaryData":
+                            for f in self.frames:
+                                await ws.send_bytes(f)
+                            if self.close_after_frames:
+                                await ws.send_bytes(signalr.frame([7, "bye", False]))
+                            if self.stream is not None and streamer is None:
+                                streamer = asyncio.create_task(self.stream(ws))
+                    elif m[0] == 1 and m[3] == "UnInitializeStreaming":
+                        self.released.append(m[4][0]["DataElement"])
+        finally:
+            if streamer is not None:
+                streamer.cancel()
         return ws
 
 

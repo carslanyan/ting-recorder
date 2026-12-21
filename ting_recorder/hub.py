@@ -9,11 +9,15 @@
 It never sends UnInitializeStreaming: the hub serves several clients per sensor, and a release from any one of them
 ends the stream for all, the Ting phone app's live view included.
 
-A session ends when no voltage arrived for `stale` seconds (also the grace after subscribing), on the hub's Close,
-or on a socket error. The next attempt follows after 5 s doubling to 5 min, jittered, reset once a session streamed
-for a minute; after a stale end (the hub works, the sensor is silent: no power at the house, or its Wi-Fi is down)
-after about 5 s. A refused subscription renews the identity once (refresh token first); refusals in a row after
-that wait 5 min doubling to 1 h.
+A session ends when no voltage arrived for `stale` seconds (also the grace after subscribing), when voltage keeps
+arriving but the newest reading's own time is more than `behind` seconds behind the clock (checked once the session
+has been up that long: after a broken connection the hub can keep trickling a few old readings a second, falling
+further behind, so the stream looks up while it records nothing current), on the hub's Close, or on a socket error.
+The next attempt follows after 5 s doubling to 5 min, jittered, reset once a session streamed for a minute; after a
+stale end (the hub works, the sensor is silent: no power at the house, or its Wi-Fi is down) after about 5 s; after
+a session that fell behind, on the doubling back-off without that reset, so a sensor that really is behind (or a
+wrong clock) is retried gently. A refused subscription renews the identity once (refresh token first); refusals in
+a row after that wait 5 min doubling to 1 h.
 """
 
 from __future__ import annotations
@@ -39,6 +43,7 @@ PING_EVERY = 5.0
 BACKOFF_MIN, BACKOFF_MAX = 5.0, 300.0
 STALE_RETRY = 5.0
 STABLE_AFTER = 60.0
+BEHIND_CHECK = 5.0
 REFUSED_MIN, REFUSED_MAX = 300.0, 3600.0
 EXPECTED = (ConnectionError, aiohttp.ClientError, asyncio.TimeoutError, TimeoutError, signalr.ProtocolError, OSError)
 
@@ -51,6 +56,10 @@ class Refused(Exception):
 
 
 class Stale(Exception):
+    pass
+
+
+class Behind(Exception):
     pass
 
 
@@ -86,6 +95,7 @@ class HubSession:
         *,
         url: str,
         stale: float = 60.0,
+        behind: float = 120.0,
         on_event: EventHandler | None = None,
     ) -> None:
         self.session = session
@@ -95,12 +105,15 @@ class HubSession:
         self.on_event = on_event or (lambda *_: None)
         self.url = url
         self.stale = stale
+        self.behind = behind
         self.status = Status(serial)
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._receiver: asyncio.Task[None] | None = None
         self._pending: dict[str, asyncio.Future[str | None]] = {}
         self._next_id = 0
         self._last_voltage = 0.0
+        self._newest_ms = 0
+        self._subscribed_at = 0.0
         self._refusals = 0
         self._optional_logged: set[str] = set()
 
@@ -135,6 +148,9 @@ class HubSession:
             except Stale as err:
                 reason = "stale"
                 log.warning("%s: %s; reconnecting", self.serial, err)
+            except Behind as err:
+                reason = "behind"
+                log.warning("%s: %s; reconnecting", self.serial, err)
             except HubClosed as err:
                 reason = "hub_close"
                 log.warning("%s: %s", self.serial, err)
@@ -156,7 +172,7 @@ class HubSession:
                 backoff, delay = BACKOFF_MIN, STALE_RETRY * random.uniform(0.8, 1.2)
             if delay is None:
                 last = self.status.last_reading_monotonic
-                if last is not None and last - started > STABLE_AFTER:
+                if reason != "behind" and last is not None and last - started > STABLE_AFTER:
                     backoff = BACKOFF_MIN
                 delay = backoff * random.uniform(0.8, 1.2)
                 backoff = min(backoff * 2, BACKOFF_MAX)
@@ -179,6 +195,7 @@ class HubSession:
             if reply.type not in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
                 raise signalr.ProtocolError(f"handshake got {reply.type.name}")
             leftover = signalr.parse_handshake(reply.data)
+            self._newest_ms = 0
         except EXPECTED:
             self.status.bump(self.status.connects, "error")
             raise
@@ -190,7 +207,7 @@ class HubSession:
             self.status.bump(self.status.connects, "ok")
             self._refusals = 0
             self.status.connected = True
-            self._last_voltage = time.monotonic()
+            self._last_voltage = self._subscribed_at = time.monotonic()
             self.on_event(self.serial, "connected", {"elements": list(self.status.subscribed)})
             return await self._watch(receiver, pinger, stop)
         finally:
@@ -281,8 +298,10 @@ class HubSession:
                     continue
                 if not found:
                     continue
-                if any(isinstance(r, decode.Combo) for r in found):
+                combos = [r.ts_ms for r in found if isinstance(r, decode.Combo)]
+                if combos:
                     self._last_voltage = self.status.last_reading_monotonic = time.monotonic()
+                    self._newest_ms = max(self._newest_ms, *combos)
                 self.status.last_arrival = arrival
                 try:
                     self.on_frame(self.serial, found, arrival)
@@ -294,10 +313,14 @@ class HubSession:
         stopper = asyncio.ensure_future(stop.wait())
         try:
             while True:
-                left = self._last_voltage + self.stale - time.monotonic()
+                now = time.monotonic()
+                left = self._last_voltage + self.stale - now
                 if left <= 0:
                     raise Stale(f"no voltage for {self.stale:.0f} s")
-                done, _ = await asyncio.wait({receiver, pinger, stopper}, timeout=left,
+                lag = self.lag()
+                if lag is not None and lag > self.behind and now - self._subscribed_at >= self.behind:
+                    raise Behind(f"the newest voltage is {lag:.0f} s behind the clock")
+                done, _ = await asyncio.wait({receiver, pinger, stopper}, timeout=min(left, BEHIND_CHECK),
                                              return_when=asyncio.FIRST_COMPLETED)
                 if stopper in done:
                     return "shutdown"
@@ -309,6 +332,12 @@ class HubSession:
                     raise ConnectionError("pinger ended")
         finally:
             stopper.cancel()
+
+    def lag(self) -> float | None:
+        """Seconds between the clock and the newest voltage reading's own time in this session, or None before one."""
+        if not self._newest_ms:
+            return None
+        return time.time() - self._newest_ms / 1000
 
     async def _teardown(self) -> None:
         ws, self._ws = self._ws, None

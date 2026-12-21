@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from ting_recorder import auth, config, demo, metrics, mqtt
 from ting_recorder.main import Recorder, main
+from ting_recorder.store import Latest
 from ting_recorder.web import create_app
 
 
@@ -249,3 +250,21 @@ def test_config_errors():
         config.load({"TING_NAMES": "nokey"})
     c = config.load({"NOMINAL_VOLTS": "230"})
     assert c.range_a == (218.5, 241.5) and c.sag_below == 207.0
+    assert config.load({}).behind_seconds == 120 and config.load({"BEHIND_SECONDS": "300"}).behind_seconds == 300
+    with pytest.raises(config.ConfigError):
+        config.load({"BEHIND_SECONDS": "5"})
+
+
+def test_health_turns_unhealthy_after_ten_minutes_without_a_sample(tmp_path):
+    cfg = config.load({"DB_PATH": str(tmp_path / "t.db"), "TOKEN_FILE": str(tmp_path / "token")})
+    r = Recorder(cfg)
+    try:
+        assert r.healthy() == (True, "waiting for the first sample")  # a fresh start never restarts itself
+        latest = r.store.latest.setdefault("TNG1", Latest())
+        latest.ts_ms = int((time.time() - 540) * 1000)
+        assert r.healthy() == (True, "ok")
+        latest.ts_ms = int((time.time() - 660) * 1000)
+        ok, why = r.healthy()
+        assert not ok and why == "no sample for 11 min"
+    finally:
+        r.store.close()
