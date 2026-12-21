@@ -34,6 +34,7 @@ OUTAGE_START = {"PowerOutage", "CommunityPowerOutage"}
 OUTAGE_END = {"PowerRestored", "PowerOrInternetRestored", "PowerOutageAndRestored", "Sag", "Swell"}
 BACKUP_AT = (3, 20)
 PRUNE_AT = (3, 50)
+HEALTH_AFTER = 600.0
 
 
 class Recorder:
@@ -190,7 +191,8 @@ class Recorder:
         for serial in wanted:
             if serial not in self.sessions:
                 session = HubSession(self._http, serial, self.identities, self.on_frame, url=self.cfg.hub_url,
-                                     stale=self.cfg.stale_seconds, on_event=self.on_event)
+                                     stale=self.cfg.stale_seconds, behind=self.cfg.behind_seconds,
+                                     on_event=self.on_event)
                 session.task = asyncio.create_task(session.run(self.stop), name=f"hub {serial}")  # type: ignore[attr-defined]
                 self.sessions[serial] = session
                 log.info("streaming %s (%s)", serial, self.name_for(serial))
@@ -313,14 +315,19 @@ class Recorder:
         log.info("pruned %d raw samples older than %d days", removed, self.cfg.raw_retention_days)
 
     def healthy(self) -> tuple[bool, str]:
-        """For /health: unhealthy only when the stream was working and then stopped for 30 minutes."""
+        """For /health: unhealthy only when the stream was working and then stopped for 10 minutes.
+
+        The stream reconnects itself long before that (no voltage for STALE_SECONDS, or BEHIND_SECONDS behind the
+        clock); this is the backstop for a stream loop that is stuck. `store.latest` starts empty, so a restart during
+        a real power cut waits for the first sample instead of restarting again.
+        """
         if self.cfg.demo:
             return True, "demo"
         newest = max((latest.ts_ms for latest in self.store.latest.values()), default=0)
         if newest == 0:
             return True, "waiting for the first sample"
         age = time.time() - newest / 1000
-        if age > 1800:
+        if age > HEALTH_AFTER:
             return False, f"no sample for {age / 60:.0f} min"
         return True, "ok"
 

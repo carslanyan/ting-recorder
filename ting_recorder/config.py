@@ -75,6 +75,7 @@ class Config:
     names: dict[str, str] = field(default_factory=dict)
     raw_retention_days: int = 30
     stale_seconds: int = 60
+    behind_seconds: int = 120
     rest_interval: int = 300
     notifications_interval: int = 60
     nominal_volts: float = 120.0
@@ -129,6 +130,7 @@ def load(env: dict[str, str] | None = None) -> Config:
         names=_pairs(env, "TING_NAMES"),
         raw_retention_days=_int(env, "RAW_RETENTION_DAYS", 30, 1),
         stale_seconds=_int(env, "STALE_SECONDS", 60, 10),
+        behind_seconds=_int(env, "BEHIND_SECONDS", 120, 30),
         rest_interval=_int(env, "REST_INTERVAL_SECONDS", 300, 60),
         notifications_interval=_int(env, "NOTIFICATIONS_INTERVAL_SECONDS", 60, 30),
         nominal_volts=_float(env, "NOMINAL_VOLTS", 120.0),

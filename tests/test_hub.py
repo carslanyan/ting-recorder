@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 
 import aiohttp
 from aiohttp import web
@@ -29,7 +30,7 @@ class OneIdentity:
         await asyncio.sleep(0)
 
 
-async def run_hub(fake: FakeHub, until, stale=60.0, timeout=5.0):
+async def run_hub(fake: FakeHub, until, stale=60.0, timeout=5.0, behind=120.0):
     app = web.Application()
     app.router.add_get("/dataHub", fake.handle)
     srv = TestServer(app)
@@ -39,7 +40,7 @@ async def run_hub(fake: FakeHub, until, stale=60.0, timeout=5.0):
     stop = asyncio.Event()
     async with aiohttp.ClientSession() as session:
         hs = HubSession(session, "TNG1", OneIdentity(), lambda s, r, a: got.extend(r),
-                        url=str(srv.make_url("/dataHub")).replace("http", "ws"), stale=stale,
+                        url=str(srv.make_url("/dataHub")).replace("http", "ws"), stale=stale, behind=behind,
                         on_event=lambda s, k, d: events.append((k, d)))
         task = asyncio.create_task(hs.run(stop))
         try:
@@ -81,6 +82,42 @@ async def test_stale_reconnects(monkeypatch):
     hs, _, events = await run_hub(fake, lambda g, e, h: fake.connections >= 2, stale=0.3)
     assert hs.status.ends.get("stale", 0) >= 1
     assert ("disconnected", {"reason": "stale"}) in events
+
+
+def trickling_hub(times) -> FakeHub:
+    """A hub that keeps sending one voltage reading every 20 ms, at the sensor times `times()` gives."""
+    fake = FakeHub()
+
+    async def stream(ws):
+        for t in times():
+            if ws.closed:
+                return
+            await ws.send_bytes(combo_frame("TNG1", t, 121.0))
+            await asyncio.sleep(0.02)
+
+    fake.stream = stream
+    return fake
+
+
+async def test_falling_behind_reconnects(monkeypatch):
+    # The hub keeps trickling readings, but their own times are far behind the clock: stale never fires.
+    monkeypatch.setattr(hubmod, "BEHIND_CHECK", 0.02)
+    monkeypatch.setattr(hubmod, "BACKOFF_MIN", 0.01)
+    old = utc(2026, 11, 9, 12)
+    fake = trickling_hub(lambda: (old for _ in range(1000)))
+    hs, got, events = await run_hub(fake, lambda g, e, h: fake.connections >= 2, behind=0.2)
+    assert hs.status.ends.get("behind", 0) >= 1 and not hs.status.ends.get("stale")
+    assert ("disconnected", {"reason": "behind"}) in events
+    assert got  # the old readings were still kept
+
+
+async def test_current_readings_do_not_count_as_behind(monkeypatch):
+    monkeypatch.setattr(hubmod, "BEHIND_CHECK", 0.02)
+    fake = trickling_hub(lambda: (datetime.now(UTC) for _ in range(1000)))
+    deadline = asyncio.get_running_loop().time() + 0.8
+    hs, got, _ = await run_hub(fake, lambda g, e, h: asyncio.get_running_loop().time() > deadline, behind=0.2)
+    assert len(got) > 10 and fake.connections == 1 and not hs.status.ends.get("behind")
+    assert hs.lag() is not None and hs.lag() < 0.2
 
 
 async def test_hub_close(monkeypatch):

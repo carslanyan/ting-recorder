@@ -79,6 +79,7 @@ All from the environment:
 | `GAP_SECONDS` | `60` | a silence at least this long is an event |
 | `RAW_RETENTION_DAYS` | `30` | 4-a-second readings (about 17 MB a day per sensor); per-minute summaries are kept for good |
 | `STALE_SECONDS` | `60` | reconnect the stream after this long without voltage |
+| `BEHIND_SECONDS` | `120` | reconnect the stream when voltage still arrives but the newest reading's own time is this far behind the clock |
 | `REST_INTERVAL_SECONDS`, `NOTIFICATIONS_INTERVAL_SECONDS` | `300`, `60` | how often it reads hazard status and the notification history |
 | `DB_PATH`, `BACKUP_DIR`, `BACKUP_KEEP` | `/data/ting.db`, `/data/backups`, `7` | a daily backup at 03:20 of everything except the raw readings; raw readings are pruned at 03:50 |
 | `RECORDER_TOKEN` or `TOKEN_FILE` | none, `/data/recorder-token` | set a token to require sign-in (a 90-day browser session, or `Authorization: Bearer`); `/health` and `/metrics` stay open. `ting-recorder new-token` writes the file (see *Sign-in*) |
