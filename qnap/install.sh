@@ -183,22 +183,32 @@ EOF
     fi
     if [ ! -s secrets/token ]; then openssl rand -hex 32 > secrets/token; fi
     if [ ! -s secrets/email ] || [ ! -s secrets/password ]; then
-        printf 'Ting account email: '
-        IFS= read -r account
-        [ -n "$account" ] || fail "No account entered"
-        printf 'Ting password (hidden): '
-        saved=$(stty -g)
-        trap 'stty "$saved"; rm -rf "$tmp"' EXIT
-        trap 'exit 1' INT HUP TERM
-        stty -echo
-        IFS= read -r password
-        stty "$saved"
-        printf '\n'
-        [ -n "$password" ] || fail "Empty password"
-        printf '%s\n' "$account" > secrets/email
-        printf '%s\n' "$password" > secrets/password
-        unset password account
-        trap 'rm -rf "$tmp"' EXIT
+        # QTS may lack stty. Use a disposable offline TTY and refuse echoed fallback.
+        docker run --rm -it --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --mount "type=bind,source=$root/secrets,target=/credentials" \
+            --entrypoint python "$image" -c '
+import getpass, os, sys, tempfile, warnings
+from pathlib import Path
+if not sys.stdin.isatty():
+    sys.exit("Interactive terminal required")
+warnings.simplefilter("error", getpass.GetPassWarning)
+email = input("Ting account email: ").strip()
+if not email:
+    sys.exit("Empty account")
+try:
+    password = getpass.getpass("Ting password (hidden): ")
+except getpass.GetPassWarning:
+    sys.exit("Cannot hide password. No credentials saved.")
+if not password.strip():
+    sys.exit("Empty password")
+os.umask(0o077)
+directory = Path("/credentials")
+for name, value in (("email", email), ("password", password)):
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as out:
+        out.write(value.encode("utf-8"))
+    os.replace(out.name, directory / name)
+'
     fi
     docker run -d --name "$name" --init --restart=unless-stopped --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m         --cap-drop ALL --security-opt no-new-privileges:true --cpus=1 --memory=1g         --log-opt max-size=5m --log-opt max-file=2         --mount "type=bind,source=$root/data,target=/data"         --mount "type=bind,source=$root/secrets,target=/run/secrets/ting,readonly"         -p "$nas:3005:3004" -e RECORDER_CLIENT="$client" -e TOKEN_FILE=/run/secrets/ting/token         -e RAW_RETENTION_DAYS=365 -e TZ=America/New_York "$image"
 fi
