@@ -234,7 +234,7 @@ for i in range(36):
                 sys.exit(0)
 sys.exit("Missing fresh data. No import. Check docker logs --tail 20 ting-recorder locally and rerun after resolving.")
 PY
-docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true     --mount "type=bind,source=$old,target=/old,readonly"     --mount "type=bind,source=$root/archive,target=/archive"     --mount "type=bind,source=$root/data,target=/data"     --entrypoint python "$image" /srv/migrate.py
+docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=1777,size=128m --cap-drop ALL --security-opt no-new-privileges:true     --mount "type=bind,source=$old,target=/old,readonly"     --mount "type=bind,source=$root/archive,target=/archive"     --mount "type=bind,source=$root/data,target=/data"     --entrypoint python "$image" /srv/migrate.py
 docker exec -i "$name" python - <<'PY'
 import csv,io,ssl,urllib.request
 from pathlib import Path
