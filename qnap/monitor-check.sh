@@ -63,8 +63,73 @@ if old and (last<=old or not db.execute("SELECT 1 FROM voltage WHERE ts=?",(old,
 print(last)
 PY
 }
+# Single-sensor raw voltage only. Completed intervals, not estimated lost samples.
+gaps(){
+    docker exec -i "$rec" python - "$1" "$2" <<'PY'
+from datetime import datetime
+from zoneinfo import ZoneInfo
+import heapq, sqlite3, sys, time
+
+mode, value = sys.argv[1:]
+zone = ZoneInfo("America/New_York")
+def fmt(ms):
+    return datetime.fromtimestamp(ms / 1000, zone).isoformat(sep=" ", timespec="milliseconds")
+
+end = int(time.time()*1000)
+if mode == "after":
+    start = int(value)
+    label = "since saved baseline"
+else:
+    if not value.isdecimal() or not 1 <= int(value) <= 168:
+        sys.exit("Specify 1 to 168 whole hours")
+    start = end - int(value)*3600000
+    label = f"last {value} h"
+
+db = sqlite3.connect("file:/data/ting.db?mode=ro", uri=True, timeout=5)
+db.execute("BEGIN")
+sensor = db.execute("SELECT serial FROM samples ORDER BY serial LIMIT 1").fetchone()
+if not sensor:
+    sys.exit("No raw samples available")
+# The primary key is (serial, ts_ms). Scan only the requested time range.
+previous = db.execute(
+    "SELECT ts_ms FROM samples WHERE serial=? AND ts_ms<=? AND voltage IS NOT NULL "
+    "ORDER BY ts_ms DESC LIMIT 1", (sensor[0],start)).fetchone()
+last = previous[0] if previous else None
+first = last if last == start else None
+count = total = 0
+largest = []
+for (ts,) in db.execute(
+    "SELECT ts_ms FROM samples WHERE serial=? AND ts_ms>? AND ts_ms<=? "
+    "AND voltage IS NOT NULL ORDER BY ts_ms", (sensor[0],start,end)):
+    if first is None:
+        first = ts
+    if last is not None and ts-last > 2000:
+        count += 1
+        total += ts-max(last,start)
+        heapq.heappush(largest,(ts-last,last,ts))
+        if len(largest)>20:
+            heapq.heappop(largest)
+    last = ts
+db.close()
+print(f"Voltage intervals >2 s ending in window ({label}, Eastern time)")
+print("Window:",fmt(start),"to",fmt(end))
+if first is None:
+    sys.exit("No raw voltage in window. Coverage unknown.")
+if previous is None:
+    print("Partial coverage. First available raw reading:",fmt(first))
+for delta,a,b in sorted(largest,reverse=True):
+    print(fmt(a),"->",fmt(b),f"{delta/1000:.3f} s", "(crosses window start)" if a<start else "")
+if count>20:
+    print("Showing 20 longest intervals")
+print(f"Completed gaps: {count} | combined time within window: {total/1000:.3f} s ({total/60000:.2f} min)")
+print(f"Last voltage age: {(end-last)/1000:.1f} s (excluded from total)")
+if end-last>2000:
+    print("No newer sample yet. Stream delivery may lag.")
+PY
+}
 baseline=.reboot-baseline
 case "${1:-status}" in
+  gaps) gaps hours "${2-24}" ;;
   status|before|after)
     mode=${1:-status}
     docker ps -a --format '{{.Names}}' | while read -r n; do
@@ -99,6 +164,9 @@ case "${1:-status}" in
     fi
     if [ "$mode" = after ]; then echo "PASS: different boot, prior data retained and new data received"; fi
     echo "PASS: production checks. Demo and other containers are informational only."
+    if [ "$mode" = after ]; then
+      gaps after "$prev" || echo "WARNING: gap report unavailable, retry with gaps" >&2
+    fi
     ;;
   enable)
     backup=ting-recorder-prehealth
@@ -165,5 +233,5 @@ case "${1:-status}" in
     done
     fail "Could not verify new readings"
     ;;
-  *) fail "Usage: sh monitor-check.sh status|before|after|enable" ;;
+  *) fail "Usage: sh monitor-check.sh status|before|after|enable|gaps [hours]" ;;
 esac
